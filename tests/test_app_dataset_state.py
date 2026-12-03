@@ -1,0 +1,138 @@
+import hashlib
+import unittest
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
+from streamlit.testing.v1 import AppTest
+
+from my_digitizer.calibration import build_calibration
+from my_digitizer.datasets import DatasetManager
+
+
+APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+ACTIVE_DATASET_STATE_KEY = "plottrace_active_dataset"
+DATASET_SELECTOR_STATE_KEY = "plottrace_dataset_selector"
+
+
+class AppDatasetStateTests(unittest.TestCase):
+    def create_app_with_datasets(self, dataset_count=1):
+        image_buffer = BytesIO()
+        Image.new("RGB", (40, 30), "white").save(image_buffer, format="PNG")
+        image_bytes = image_buffer.getvalue()
+
+        app = AppTest.from_file(str(APP_PATH)).run()
+        app.file_uploader[0].set_value(
+            ("graph.png", image_bytes, "image/png")
+        )
+        app.run()
+
+        manager = DatasetManager()
+        datasets = [manager.create() for _ in range(dataset_count)]
+        app.session_state["plottrace_datasets"] = manager
+        app.session_state[ACTIVE_DATASET_STATE_KEY] = manager.active_id
+        app.session_state[DATASET_SELECTOR_STATE_KEY] = manager.active_id
+        app.session_state["plottrace_calibration"] = build_calibration(
+            (2, 2), (30, 2), (2, 24), (0, 0), 10, 10
+        )
+        app.session_state["plottrace_calibration_points"] = [
+            (2, 2),
+            (30, 2),
+            (2, 24),
+        ]
+        app.run()
+        self.assertFalse(app.exception)
+        return app, manager, datasets, image_bytes
+
+    def test_renaming_active_dataset_then_graph_rerun_keeps_selection_and_data(self):
+        app, manager, (dataset,), image_bytes = self.create_app_with_datasets()
+        dataset.points.append((18, 12))
+        original_color = dataset.color
+        name_key = f"plottrace_dataset_name_{dataset.id}"
+
+        app.get_by_key(name_key).set_value("Renamed curve").run()
+
+        self.assertEqual(manager.active_id, dataset.id)
+        self.assertEqual(dataset.name, "Renamed curve")
+        self.assertEqual(dataset.color, original_color)
+        self.assertEqual(dataset.points, [(18, 12)])
+        self.assertEqual(
+            app.session_state[DATASET_SELECTOR_STATE_KEY], dataset.id
+        )
+
+        # Deliver a graph click under the active component key after rename.
+        digest = hashlib.sha256(image_bytes).hexdigest()
+        click_key = (
+            f"plottrace_clickable_{digest}_digitize_"
+            f"{app.session_state['plottrace_interaction_generation']}"
+        )
+        app.session_state[click_key] = {
+            "unix_time": 123,
+            "x": 22,
+            "y": 14,
+            "width": 40,
+            "height": 30,
+        }
+        app.run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(manager.active_id, dataset.id)
+        self.assertEqual(app.session_state[ACTIVE_DATASET_STATE_KEY], dataset.id)
+        self.assertEqual(app.session_state[DATASET_SELECTOR_STATE_KEY], dataset.id)
+        self.assertEqual(dataset.name, "Renamed curve")
+        self.assertEqual(dataset.color, original_color)
+        self.assertEqual(dataset.points, [(18, 12), (22, 14)])
+
+    def test_switch_create_and_delete_keep_widget_and_manager_synchronized(self):
+        app, manager, (first, second), _ = self.create_app_with_datasets(2)
+        first.points.append((5, 6))
+        second.points.append((7, 8))
+
+        app.get_by_key(DATASET_SELECTOR_STATE_KEY).select(second.id).run()
+        self.assertEqual(manager.active_id, second.id)
+        self.assertEqual(app.session_state[ACTIVE_DATASET_STATE_KEY], second.id)
+
+        app.get_by_key("plottrace_create_dataset").click().run()
+        created_id = manager.active_id
+        self.assertNotIn(created_id, (first.id, second.id))
+        self.assertEqual(app.session_state[DATASET_SELECTOR_STATE_KEY], created_id)
+
+        app.get_by_key(f"plottrace_request_delete_{created_id}").click().run()
+        app.get_by_key(f"plottrace_confirm_delete_{created_id}").click().run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(manager.active_id, first.id)
+        self.assertEqual(app.session_state[ACTIVE_DATASET_STATE_KEY], first.id)
+        self.assertEqual(app.session_state[DATASET_SELECTOR_STATE_KEY], first.id)
+        self.assertEqual(first.points, [(5, 6)])
+        self.assertEqual(second.points, [(7, 8)])
+
+    def test_editing_axis_labels_keeps_calibration_and_digitized_points(self):
+        app, manager, (dataset,), _ = self.create_app_with_datasets()
+        dataset.points.append((18, 12))
+        calibration = app.session_state["plottrace_calibration"]
+
+        app.get_by_key("plottrace_x_axis_label").set_value("Time (s)")
+        app.get_by_key("plottrace_y_axis_label").set_value("Force, N").run()
+
+        self.assertFalse(app.exception)
+        self.assertIs(app.session_state["plottrace_calibration"], calibration)
+        self.assertEqual(dataset.points, [(18, 12)])
+        self.assertEqual(app.session_state["plottrace_x_axis_label"], "Time (s)")
+        self.assertEqual(app.session_state["plottrace_y_axis_label"], "Force, N")
+        self.assertIn("Time (s)", app.code[0].value)
+        self.assertIn("Force, N", app.code[0].value)
+
+    def test_csv_download_is_disabled_until_points_exist(self):
+        app, _, (dataset,), _ = self.create_app_with_datasets()
+
+        self.assertTrue(app.get("download_button")[0].disabled)
+
+        dataset.points.append((18, 12))
+        app.run()
+
+        self.assertFalse(app.exception)
+        self.assertFalse(app.get("download_button")[0].disabled)
+
+if __name__ == "__main__":
+    unittest.main()
