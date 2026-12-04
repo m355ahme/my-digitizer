@@ -3,10 +3,42 @@
 import math
 
 
+def calculate_image_viewport(
+    image_size: tuple[int, int],
+    zoom: float = 1.0,
+    horizontal_position: float = 0.5,
+    vertical_position: float = 0.5,
+) -> tuple[int, int, int, int]:
+    """Return the source-image crop for a zoom level and normalized pan positions."""
+    image_width, image_height = image_size
+    values = (zoom, horizontal_position, vertical_position)
+    if image_width <= 0 or image_height <= 0 or not all(
+        math.isfinite(float(value)) for value in values
+    ):
+        raise ValueError("The image view contains invalid dimensions or positions.")
+    if zoom < 1:
+        raise ValueError("Zoom must be at least 100%.")
+
+    viewport_width = max(1, round(image_width / zoom))
+    viewport_height = max(1, round(image_height / zoom))
+    horizontal_position = min(max(horizontal_position, 0.0), 1.0)
+    vertical_position = min(max(vertical_position, 0.0), 1.0)
+    left = round((image_width - viewport_width) * horizontal_position)
+    top = round((image_height - viewport_height) * vertical_position)
+    return (
+        left,
+        top,
+        left + viewport_width,
+        top + viewport_height,
+    )
+
+
 def map_click_to_image(
-    click: dict[str, int | float], image_size: tuple[int, int]
+    click: dict[str, int | float],
+    image_size: tuple[int, int],
+    viewport: tuple[int, int, int, int] | None = None,
 ) -> tuple[int, int]:
-    """Scale a displayed-image click to integer pixels in the original image."""
+    """Map a click on a displayed image or crop to original-image pixels."""
     display_x = float(click["x"])
     display_y = float(click["y"])
     display_width = float(click["width"])
@@ -20,9 +52,15 @@ def map_click_to_image(
         raise ValueError("The image-clicking component returned invalid dimensions.")
 
     image_width, image_height = image_size
-    x = round(display_x * image_width / display_width)
-    y = round(display_y * image_height / display_height)
+    if viewport is None:
+        left, top, right, bottom = 0, 0, image_width, image_height
+    else:
+        left, top, right, bottom = viewport
+        if not (0 <= left < right <= image_width and 0 <= top < bottom <= image_height):
+            raise ValueError("The image viewport is outside the original image.")
+    x = round(left + display_x * (right - left) / display_width)
+    y = round(top + display_y * (bottom - top) / display_height)
     return (
-        min(max(x, 0), image_width - 1),
-        min(max(y, 0), image_height - 1),
+        min(max(x, left), right - 1),
+        min(max(y, top), bottom - 1),
     )

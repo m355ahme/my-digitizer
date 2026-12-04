@@ -43,6 +43,50 @@ class CalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(log_linear.pixel_to_data((50, 50))[0], 1)
         self.assertAlmostEqual(log_linear.pixel_to_data((50, 50))[1], 2)
 
+    def test_inverse_calibration_round_trips_linear_and_rotated_axes(self):
+        calibrations = (
+            build_calibration(
+                (20, 30), (120, 30), (20, 130), (5, -2), 25, 18
+            ),
+            build_calibration(
+                (100, 100), (170, 170), (30, 170), (2, 4), 9, -6
+            ),
+        )
+        pixel = (47.25, 89.75)
+
+        for calibration in calibrations:
+            with self.subTest(calibration=calibration):
+                values = calibration.pixel_to_data(pixel)
+                restored = calibration.data_to_pixel(values)
+                self.assertAlmostEqual(restored[0], pixel[0])
+                self.assertAlmostEqual(restored[1], pixel[1])
+
+    def test_inverse_calibration_round_trips_log_and_semi_log_axes(self):
+        calibrations = (
+            build_calibration(
+                (0, 0), (100, 0), (0, 100), (10, 0.1), 1000, 100, "log", "log"
+            ),
+            build_calibration(
+                (100, 100), (170, 170), (30, 170), (1, -3), 100, 7, "log", "linear"
+            ),
+        )
+        pixel = (43.125, 61.875)
+
+        for calibration in calibrations:
+            with self.subTest(calibration=calibration):
+                restored = calibration.data_to_pixel(calibration.pixel_to_data(pixel))
+                self.assertAlmostEqual(restored[0], pixel[0])
+                self.assertAlmostEqual(restored[1], pixel[1])
+
+    def test_inverse_calibration_rejects_non_finite_and_non_positive_log_values(self):
+        calibration = build_calibration(
+            (0, 0), (100, 0), (0, 100), (1, 1), 100, 100, "log", "log"
+        )
+        for values in ((0, 10), (10, -1), (float("nan"), 1), (1, float("inf"))):
+            with self.subTest(values=values):
+                with self.assertRaises(CalibrationError):
+                    calibration.data_to_pixel(values)
+
     def test_rejects_coincident_and_nearly_collinear_points(self):
         with self.assertRaisesRegex(CalibrationError, "distinct"):
             build_calibration((10, 10), (10, 10), (20, 30), (0, 0), 1, 1)

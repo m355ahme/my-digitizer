@@ -15,7 +15,10 @@ from my_digitizer.calibration import (
 )
 from my_digitizer.datasets import Dataset, DatasetManager
 from my_digitizer.export import coordinates_csv, encode_csv_for_download
-from my_digitizer.image_coordinates import map_click_to_image
+from my_digitizer.image_coordinates import (
+    calculate_image_viewport,
+    map_click_to_image,
+)
 
 
 SUPPORTED_FORMATS = {"GIF", "JPEG", "PNG", "TIFF"}
@@ -34,6 +37,7 @@ AXIS_LABEL_DEFAULTS = {
 }
 ACTIVE_DATASET_STATE_KEY = "plottrace_active_dataset"
 DATASET_SELECTOR_STATE_KEY = "plottrace_dataset_selector"
+IMAGE_ZOOM_CHOICES = (1.0, 1.5, 2.0, 3.0, 4.0)
 
 
 def read_first_frame(image_bytes: bytes) -> tuple[Image.Image, str, int]:
@@ -106,6 +110,8 @@ def clear_graph_state(image_digest: str | None) -> None:
                 "plottrace_dataset_name_",
                 "plottrace_dataset_color_",
                 "plottrace_remove_point_",
+                "plottrace_coordinate_editor_",
+                "plottrace_coordinate_edit_error_",
             )
         ):
             del state[key]
@@ -115,8 +121,20 @@ def clear_graph_state(image_digest: str | None) -> None:
     state["plottrace_last_click"] = None
     state["plottrace_interaction_mode"] = "inactive"
     state["plottrace_interaction_generation"] += 1
+    state["plottrace_image_zoom"] = 1.0
+    state["plottrace_image_horizontal_position"] = 50
+    state["plottrace_image_vertical_position"] = 50
     for key, value in CALIBRATION_VALUE_DEFAULTS.items():
         state[key] = value
+
+
+def reset_image_view() -> None:
+    """Return to the full image and invalidate any click from the prior view."""
+    state = st.session_state
+    state["plottrace_image_zoom"] = 1.0
+    state["plottrace_image_horizontal_position"] = 50
+    state["plottrace_image_vertical_position"] = 50
+    invalidate_click_target()
 
 
 def invalidate_click_target() -> None:
@@ -142,6 +160,43 @@ def create_dataset() -> None:
     st.session_state[ACTIVE_DATASET_STATE_KEY] = dataset.id
     st.session_state[DATASET_SELECTOR_STATE_KEY] = dataset.id
     invalidate_click_target()
+
+
+def apply_coordinate_edits(dataset_id: str, point_indices: list[int]) -> None:
+    """Apply data-editor deltas to the current dataset and discard the stale delta."""
+    state = st.session_state
+    manager = state["plottrace_datasets"]
+    editor_key = f"plottrace_coordinate_editor_{dataset_id}"
+    error_key = f"plottrace_coordinate_edit_error_{dataset_id}"
+    editor_state = state.get(editor_key, {})
+    errors = []
+
+    if manager.active_id == dataset_id:
+        dataset = manager.get(dataset_id)
+        calibration = state["plottrace_calibration"]
+        for row_index, changes in editor_state.get("edited_rows", {}).items():
+            point_number = str(row_index)
+            try:
+                index = point_indices[int(row_index)]
+                point_number = str(index + 1)
+                if not 0 <= index < len(dataset.points):
+                    raise IndexError("The selected point no longer exists.")
+                current = calibration.pixel_to_data(dataset.points[index])
+                coordinates = (
+                    changes.get("X", current[0]),
+                    changes.get("Y", current[1]),
+                )
+                manager.update_point_from_data(
+                    dataset_id, index, coordinates, calibration
+                )
+            except (CalibrationError, IndexError, TypeError, ValueError) as error:
+                errors.append(f"Point {point_number}: {error}")
+
+    if errors:
+        state[error_key] = " ".join(errors)
+    else:
+        state.pop(error_key, None)
+    state.pop(editor_key, None)
 
 
 def select_dataset() -> None:
@@ -171,6 +226,7 @@ def recolor_dataset(dataset_id: str) -> None:
 def undo_active_point() -> None:
     active = st.session_state["plottrace_datasets"].active
     if active and active.points:
+        st.session_state.pop(f"plottrace_coordinate_editor_{active.id}", None)
         active.points.pop()
         st.session_state[f"plottrace_remove_point_{active.id}"] = 0
     invalidate_click_target()
@@ -179,6 +235,7 @@ def undo_active_point() -> None:
 def clear_active_dataset() -> None:
     active = st.session_state["plottrace_datasets"].active
     if active:
+        st.session_state.pop(f"plottrace_coordinate_editor_{active.id}", None)
         st.session_state["plottrace_datasets"].clear(active.id)
         st.session_state[f"plottrace_remove_point_{active.id}"] = 0
     invalidate_click_target()
@@ -190,6 +247,7 @@ def select_point_for_removal() -> None:
 
 def remove_selected_point(dataset_id: str) -> None:
     key = f"plottrace_remove_point_{dataset_id}"
+    st.session_state.pop(f"plottrace_coordinate_editor_{dataset_id}", None)
     st.session_state["plottrace_datasets"].remove_point(
         dataset_id, st.session_state[key]
     )
@@ -205,6 +263,8 @@ def request_dataset_deletion(dataset_id: str) -> None:
 def delete_dataset(dataset_id: str) -> None:
     manager = st.session_state["plottrace_datasets"]
     manager.delete(dataset_id)
+    st.session_state.pop(f"plottrace_coordinate_editor_{dataset_id}", None)
+    st.session_state.pop(f"plottrace_coordinate_edit_error_{dataset_id}", None)
     st.session_state["plottrace_pending_dataset_delete"] = None
     sync_dataset_selection()
     invalidate_click_target()
@@ -255,6 +315,9 @@ for key, value in {
     "plottrace_last_click": None,
     "plottrace_interaction_mode": "inactive",
     "plottrace_interaction_generation": 0,
+    "plottrace_image_zoom": 1.0,
+    "plottrace_image_horizontal_position": 50,
+    "plottrace_image_vertical_position": 50,
     **CALIBRATION_VALUE_DEFAULTS,
     **AXIS_LABEL_DEFAULTS,
 }.items():
@@ -693,6 +756,14 @@ if image is not None:
         marked_image = image_with_markers(
             image, calibration_points, dataset_manager.datasets
         )
+        zoom = st.session_state["plottrace_image_zoom"]
+        viewport = calculate_image_viewport(
+            image.size,
+            zoom,
+            st.session_state["plottrace_image_horizontal_position"] / 100,
+            st.session_state["plottrace_image_vertical_position"] / 100,
+        )
+        visible_image = marked_image.crop(viewport)
         active_dataset = dataset_manager.active
         click_enabled = (
             st.session_state["plottrace_interaction_mode"] == "calibrate"
@@ -702,15 +773,47 @@ if image is not None:
             )
         )
         st.markdown("### Graph")
+        zoom_column, horizontal_column, vertical_column, reset_column = st.columns(
+            [0.8, 1.15, 1.15, 0.75], gap="small"
+        )
+        zoom_column.selectbox(
+            "Zoom",
+            IMAGE_ZOOM_CHOICES,
+            format_func=lambda value: f"{int(value * 100)}%",
+            key="plottrace_image_zoom",
+            on_change=invalidate_click_target,
+        )
+        horizontal_column.slider(
+            "Horizontal",
+            min_value=0,
+            max_value=100,
+            key="plottrace_image_horizontal_position",
+            disabled=zoom == 1.0,
+            on_change=invalidate_click_target,
+        )
+        vertical_column.slider(
+            "Vertical",
+            min_value=0,
+            max_value=100,
+            key="plottrace_image_vertical_position",
+            disabled=zoom == 1.0,
+            on_change=invalidate_click_target,
+        )
+        reset_column.button(
+            "Reset view",
+            key="plottrace_reset_image_view",
+            on_click=reset_image_view,
+            use_container_width=True,
+        )
         if (
             st.session_state["plottrace_pending_recalibration"]
             or st.session_state["plottrace_pending_dataset_delete"] is not None
             or not click_enabled
         ):
-            st.image(marked_image, width="stretch")
+            st.image(visible_image, width="stretch")
         else:
             click = streamlit_image_coordinates(
-                marked_image,
+                visible_image,
                 width="stretch",
                 key=(
                     f"plottrace_clickable_{image_digest}_"
@@ -722,7 +825,7 @@ if image is not None:
             if click is not None:
                 event_id = (click["unix_time"], click["x"], click["y"])
                 if event_id != st.session_state["plottrace_last_click"]:
-                    pixel = map_click_to_image(click, image.size)
+                    pixel = map_click_to_image(click, image.size, viewport)
                     if st.session_state["plottrace_interaction_mode"] == "calibrate":
                         if len(calibration_points) < 3:
                             calibration_points.append(pixel)
@@ -731,7 +834,13 @@ if image is not None:
                             "plottrace_datasets"
                         ].active
                         if active_dataset is not None:
-                            active_dataset.points.append(pixel)
+                            st.session_state.pop(
+                                f"plottrace_coordinate_editor_{active_dataset.id}",
+                                None,
+                            )
+                            st.session_state["plottrace_datasets"].add_point(
+                                active_dataset.id, pixel
+                            )
                     st.session_state["plottrace_last_click"] = event_id
                     st.rerun()
 
@@ -761,6 +870,7 @@ if image is not None:
                 st.metric("Points in active dataset", len(active_dataset.points))
             if active_dataset and active_dataset.points:
                 coordinate_rows = []
+                coordinate_point_indices = []
                 for index, pixel in enumerate(active_dataset.points, start=1):
                     try:
                         x_value, y_value = calibration.pixel_to_data(pixel)
@@ -768,19 +878,36 @@ if image is not None:
                         st.error(f"Could not convert point {index}: {error}")
                         continue
                     coordinate_rows.append({"Point": index, "X": x_value, "Y": y_value})
-                st.dataframe(
+                    coordinate_point_indices.append(index - 1)
+                st.caption("Edit X or Y directly to reposition a marker on the graph.")
+                st.data_editor(
                     coordinate_rows,
                     column_config={
+                        "Point": st.column_config.NumberColumn(
+                            "Point", disabled=True
+                        ),
                         "X": st.column_config.NumberColumn(
-                            label=st.session_state["plottrace_x_axis_label"]
+                            label=st.session_state["plottrace_x_axis_label"],
+                            format="%.17g",
                         ),
                         "Y": st.column_config.NumberColumn(
-                            label=st.session_state["plottrace_y_axis_label"]
+                            label=st.session_state["plottrace_y_axis_label"],
+                            format="%.17g",
                         ),
                     },
                     hide_index=True,
+                    num_rows="fixed",
                     width="stretch",
+                    height=min(300, max(100, 38 + 35 * len(coordinate_rows))),
+                    key=f"plottrace_coordinate_editor_{active_dataset.id}",
+                    on_change=apply_coordinate_edits,
+                    args=(active_dataset.id, coordinate_point_indices),
                 )
+                edit_error = st.session_state.get(
+                    f"plottrace_coordinate_edit_error_{active_dataset.id}"
+                )
+                if edit_error:
+                    st.error(f"Could not update coordinates: {edit_error}")
             elif active_dataset is not None:
                 st.caption("No data points in this dataset yet.")
             elif calibrated:

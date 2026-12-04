@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from colorsys import hls_to_rgb
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from my_digitizer.calibration import AffineCalibration
 
 
 @dataclass
@@ -13,7 +18,7 @@ class Dataset:
     id: str
     name: str
     color: str
-    points: list[tuple[int, int]] = field(default_factory=list)
+    points: list[tuple[float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -76,9 +81,43 @@ class DatasetManager:
         int(color[1:], 16)
         self.get(dataset_id).color = color
 
-    def remove_point(self, dataset_id: str, index: int) -> tuple[int, int]:
+    def add_point(self, dataset_id: str, point: tuple[float, float]) -> bool:
+        """Add a finite image point unless it duplicates one already in the dataset."""
+        dataset = self.get(dataset_id)
+        try:
+            coordinates = (float(point[0]), float(point[1]))
+        except (OverflowError, TypeError, ValueError) as error:
+            raise ValueError("Point coordinates must be finite numbers.") from error
+        if not all(math.isfinite(value) for value in coordinates):
+            raise ValueError("Point coordinates must be finite.")
+        if any(_same_point(coordinates, existing) for existing in dataset.points):
+            return False
+        dataset.points.append(coordinates)
+        return True
+
+    def remove_point(self, dataset_id: str, index: int) -> tuple[float, float]:
         """Remove and return a point by its zero-based position."""
         return self.get(dataset_id).points.pop(index)
+
+    def update_point_from_data(
+        self,
+        dataset_id: str,
+        index: int,
+        coordinates: tuple[float, float],
+        calibration: AffineCalibration,
+    ) -> tuple[float, float]:
+        """Update a point from graph coordinates without allowing duplicates."""
+        dataset = self.get(dataset_id)
+        if not 0 <= index < len(dataset.points):
+            raise IndexError("The selected point no longer exists.")
+        pixel = calibration.data_to_pixel(coordinates)
+        if any(
+            other_index != index and _same_point(pixel, other)
+            for other_index, other in enumerate(dataset.points)
+        ):
+            raise ValueError("This coordinate would duplicate another point.")
+        dataset.points[index] = pixel
+        return pixel
 
     def clear(self, dataset_id: str) -> None:
         """Remove all points from one dataset."""
@@ -92,6 +131,15 @@ class DatasetManager:
         ]
         if self.active_id == dataset_id:
             self.active_id = self.datasets[0].id if self.datasets else None
+
+
+def _same_point(
+    first: tuple[float, float], second: tuple[float, float]
+) -> bool:
+    return all(
+        math.isclose(left, right, rel_tol=1e-12, abs_tol=1e-9)
+        for left, right in zip(first, second)
+    )
 
 
 def dataset_color(index: int) -> str:

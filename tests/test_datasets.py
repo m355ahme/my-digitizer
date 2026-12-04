@@ -1,6 +1,7 @@
 import pickle
 import unittest
 
+from my_digitizer.calibration import CalibrationError, build_calibration
 from my_digitizer.datasets import DatasetManager
 
 
@@ -59,6 +60,70 @@ class DatasetManagerTests(unittest.TestCase):
         self.assertEqual(removed, (1, 2))
         self.assertEqual(first.points, [(3, 4)])
         self.assertEqual(second.points, [(5, 6)])
+
+    def test_editing_coordinates_updates_only_requested_dataset(self):
+        first = self.manager.create()
+        second = self.manager.create()
+        first.points.append((10, 20))
+        second.points.append((30, 40))
+        calibration = build_calibration(
+            (0, 0), (100, 0), (0, 100), (0, 0), 10, 10
+        )
+        coordinates = calibration.pixel_to_data((25.123456789, 35.987654321))
+
+        updated = self.manager.update_point_from_data(
+            first.id, 0, coordinates, calibration
+        )
+
+        self.assertAlmostEqual(updated[0], 25.123456789)
+        self.assertAlmostEqual(updated[1], 35.987654321)
+        self.assertEqual(first.points, [updated])
+        self.assertEqual(second.points, [(30, 40)])
+
+    def test_add_point_rejects_duplicate_and_non_finite_coordinates(self):
+        dataset = self.manager.create()
+        self.assertTrue(self.manager.add_point(dataset.id, (10, 20)))
+
+        self.assertFalse(self.manager.add_point(dataset.id, (10 + 1e-10, 20)))
+        self.assertEqual(dataset.points, [(10.0, 20.0)])
+        with self.assertRaisesRegex(ValueError, "must be finite"):
+            self.manager.add_point(dataset.id, (float("nan"), 1))
+
+    def test_invalid_or_duplicate_coordinate_edit_preserves_point(self):
+        dataset = self.manager.create()
+        dataset.points.extend([(10, 20), (30, 40)])
+        calibration = build_calibration(
+            (0, 0), (100, 0), (0, 100), (1, 1), 100, 100, "log", "log"
+        )
+        original = dataset.points[0]
+        duplicate_values = calibration.pixel_to_data(dataset.points[1])
+
+        with self.assertRaises(CalibrationError):
+            self.manager.update_point_from_data(
+                dataset.id, 0, (0, 10), calibration
+            )
+        self.assertEqual(dataset.points[0], original)
+        with self.assertRaisesRegex(ValueError, "duplicate another point"):
+            self.manager.update_point_from_data(
+                dataset.id, 0, duplicate_values, calibration
+            )
+        self.assertEqual(dataset.points[0], original)
+
+    def test_editing_one_coordinate_preserves_the_other_axis_value(self):
+        dataset = self.manager.create()
+        dataset.points.append((10, 20))
+        calibration = build_calibration(
+            (0, 0), (100, 0), (0, 100), (0, 0), 10, 10
+        )
+        previous_y = calibration.pixel_to_data(dataset.points[0])[1]
+
+        updated = self.manager.update_point_from_data(
+            dataset.id, 0, (8.5, previous_y), calibration
+        )
+
+        resulting_values = calibration.pixel_to_data(updated)
+        self.assertAlmostEqual(resulting_values[0], 8.5)
+        self.assertAlmostEqual(resulting_values[1], previous_y)
 
     def test_clear_only_clears_requested_dataset(self):
         first = self.manager.create()

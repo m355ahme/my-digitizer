@@ -135,5 +135,79 @@ class AppDatasetStateTests(unittest.TestCase):
         self.assertEqual(len(app.get("download_button")), 1)
         self.assertFalse(app.get("download_button")[0].disabled)
 
+    def test_active_coordinate_table_and_csv_follow_point_edits(self):
+        app, manager, (first, second), _ = self.create_app_with_datasets(2)
+        first.points.append((10, 10))
+        second.points.append((25, 15))
+        app.get_by_key(DATASET_SELECTOR_STATE_KEY).select(first.id).run()
+
+        calibration = app.session_state["plottrace_calibration"]
+        editor = app.get("data_editor")[0]
+        self.assertEqual(list(editor.value.columns), ["Point", "X", "Y"])
+        self.assertEqual(len(editor.value), 1)
+        self.assertEqual(
+            editor.value.iloc[0]["X"], calibration.pixel_to_data((10, 10))[0]
+        )
+        self.assertTrue(
+            any("Edit X or Y directly" in caption.value for caption in app.caption)
+        )
+
+        manager.update_point_from_data(first.id, 0, (8.5, 6.25), calibration)
+        app.run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(first.points, [calibration.data_to_pixel((8.5, 6.25))])
+        self.assertEqual(second.points, [(25, 15)])
+        self.assertAlmostEqual(app.get("data_editor")[0].value.iloc[0]["X"], 8.5)
+        self.assertIn("8.5", app.code[0].value)
+        self.assertIn("6.25", app.code[0].value)
+
+    def test_zoom_reset_preserves_data_and_new_upload_resets_view(self):
+        app, manager, (dataset,), image_bytes = self.create_app_with_datasets()
+        dataset.points.append((18, 12))
+        calibration = app.session_state["plottrace_calibration"]
+        old_generation = app.session_state["plottrace_interaction_generation"]
+
+        app.get_by_key("plottrace_image_zoom").set_value(2.0).run()
+        stale_click_key = (
+            f"plottrace_clickable_{hashlib.sha256(image_bytes).hexdigest()}_"
+            f"digitize_{old_generation}"
+        )
+        app.session_state[stale_click_key] = {
+            "unix_time": 456,
+            "x": 20,
+            "y": 15,
+            "width": 40,
+            "height": 30,
+        }
+        app.run()
+        app.get_by_key("plottrace_image_horizontal_position").set_value(100).run()
+        app.get_by_key("plottrace_image_vertical_position").set_value(0).run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(dataset.points, [(18, 12)])
+        self.assertIs(app.session_state["plottrace_calibration"], calibration)
+        self.assertEqual(app.session_state["plottrace_image_zoom"], 2.0)
+
+        app.get_by_key("plottrace_reset_image_view").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["plottrace_image_zoom"], 1.0)
+        self.assertEqual(app.session_state["plottrace_image_horizontal_position"], 50)
+        self.assertEqual(app.session_state["plottrace_image_vertical_position"], 50)
+        self.assertEqual(dataset.points, [(18, 12)])
+        self.assertIs(app.session_state["plottrace_calibration"], calibration)
+
+        replacement = BytesIO()
+        Image.new("RGB", (50, 35), "white").save(replacement, format="PNG")
+        app.file_uploader[0].set_value(
+            ("replacement.png", replacement.getvalue(), "image/png")
+        ).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["plottrace_image_zoom"], 1.0)
+        self.assertEqual(app.session_state["plottrace_image_horizontal_position"], 50)
+        self.assertEqual(app.session_state["plottrace_image_vertical_position"], 50)
+        self.assertEqual(app.session_state["plottrace_datasets"].point_count, 0)
+        self.assertIsNone(app.session_state["plottrace_calibration"])
+
 if __name__ == "__main__":
     unittest.main()

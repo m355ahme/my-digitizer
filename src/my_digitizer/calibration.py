@@ -38,6 +38,36 @@ class AffineCalibration:
         )
         return values
 
+    def data_to_pixel(self, values: tuple[float, float]) -> tuple[float, float]:
+        """Convert graph values back to original-image pixel coordinates."""
+        try:
+            data_point = np.asarray(values, dtype=float)
+        except (OverflowError, TypeError, ValueError) as error:
+            raise CalibrationError(
+                "The graph coordinates must be finite numbers."
+            ) from error
+        if data_point.shape != (2,) or not np.isfinite(data_point).all():
+            raise CalibrationError("The graph coordinates must be finite numbers.")
+
+        transformed = np.asarray(
+            [
+                _to_transformed(float(data_point[0]), self.x_scale, "X"),
+                _to_transformed(float(data_point[1]), self.y_scale, "Y"),
+            ]
+        )
+        try:
+            pixel = np.asarray(self.pixel_origin) + np.linalg.solve(
+                np.asarray(self.matrix),
+                transformed - np.asarray(self.transformed_origin),
+            )
+        except np.linalg.LinAlgError as error:
+            raise CalibrationError("The calibration cannot be inverted.") from error
+        if not np.isfinite(pixel).all():
+            raise CalibrationError(
+                "The converted image coordinates are outside the valid range."
+            )
+        return float(pixel[0]), float(pixel[1])
+
 
 def _to_transformed(value: float, scale: AxisScale, axis: str) -> float:
     if not math.isfinite(value):
@@ -45,7 +75,7 @@ def _to_transformed(value: float, scale: AxisScale, axis: str) -> float:
     if scale == "log":
         if value <= 0:
             raise CalibrationError(
-                f"The {axis}-axis reference values must be positive for logarithmic scaling."
+                f"The {axis}-axis values must be positive for logarithmic scaling."
             )
         return math.log10(value)
     if scale == "linear":
