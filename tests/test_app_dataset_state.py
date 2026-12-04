@@ -83,6 +83,78 @@ class AppDatasetStateTests(unittest.TestCase):
         self.assertEqual(dataset.color, original_color)
         self.assertEqual(dataset.points, [(18, 12), (22, 14)])
 
+    def test_changing_color_before_digitizing_updates_active_dataset(self):
+        app, manager, (dataset,), _ = self.create_app_with_datasets()
+        color = "#123456"
+        color_key = f"plottrace_dataset_color_{dataset.id}"
+
+        app.get_by_key(color_key).set_value(color).run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(manager.get(dataset.id).color, color)
+        self.assertEqual(dataset.points, [])
+        self.assertEqual(app.session_state[color_key], color)
+        self.assertEqual(manager.active_id, dataset.id)
+
+    def test_changing_color_after_digitizing_preserves_existing_markers(self):
+        app, manager, (dataset,), _ = self.create_app_with_datasets()
+        dataset.points.extend([(8, 9), (24, 18)])
+        points = list(dataset.points)
+        color = "#654321"
+        color_key = f"plottrace_dataset_color_{dataset.id}"
+
+        app.get_by_key(color_key).set_value(color).run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(manager.get(dataset.id).color, color)
+        self.assertEqual(dataset.points, points)
+        self.assertEqual(app.session_state[color_key], color)
+
+    def test_changing_color_after_renaming_keeps_dataset_identity_and_points(self):
+        app, manager, (dataset,), _ = self.create_app_with_datasets()
+        dataset.points.append((18, 12))
+        color = "#abcdef"
+        color_key = f"plottrace_dataset_color_{dataset.id}"
+
+        app.get_by_key(
+            f"plottrace_dataset_name_{dataset.id}"
+        ).set_value("Renamed curve").run()
+        app.get_by_key(color_key).set_value(color).run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(manager.active_id, dataset.id)
+        self.assertEqual(dataset.name, "Renamed curve")
+        self.assertEqual(manager.get(dataset.id).color, color)
+        self.assertEqual(dataset.points, [(18, 12)])
+
+    def test_changing_color_after_switching_targets_the_selected_dataset(self):
+        app, manager, (first, second), _ = self.create_app_with_datasets(2)
+        first.points.append((8, 9))
+        second.points.append((24, 18))
+        first_color = first.color
+        second_color = "#fedcba"
+
+        app.get_by_key(DATASET_SELECTOR_STATE_KEY).select(second.id).run()
+        color_key = f"plottrace_dataset_color_{second.id}"
+        app.get_by_key(color_key).set_value(second_color).run()
+
+        self.assertFalse(app.exception)
+        self.assertEqual(manager.active_id, second.id)
+        self.assertEqual(app.session_state[ACTIVE_DATASET_STATE_KEY], second.id)
+        self.assertEqual(app.session_state[DATASET_SELECTOR_STATE_KEY], second.id)
+        self.assertEqual(first.color, first_color)
+        self.assertEqual(second.color, second_color)
+        self.assertEqual(first.points, [(8, 9)])
+        self.assertEqual(second.points, [(24, 18)])
+
+        app.get_by_key(DATASET_SELECTOR_STATE_KEY).select(first.id).run()
+        self.assertFalse(app.exception)
+        self.assertEqual(
+            app.session_state[f"plottrace_dataset_color_{first.id}"], first_color
+        )
+        self.assertEqual(first.points, [(8, 9)])
+        self.assertEqual(second.points, [(24, 18)])
+
     def test_switch_create_and_delete_keep_widget_and_manager_synchronized(self):
         app, manager, (first, second), _ = self.create_app_with_datasets(2)
         first.points.append((5, 6))

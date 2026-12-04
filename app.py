@@ -684,6 +684,7 @@ if image is not None:
                     "Marker colour",
                     key=color_key,
                     on_change=recolor_dataset,
+                    args=(active_dataset.id,),
                 )
 
                 undo_column, clear_column, delete_column = st.columns(3)
