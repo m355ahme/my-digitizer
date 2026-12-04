@@ -123,15 +123,16 @@ class AppDatasetStateTests(unittest.TestCase):
         self.assertIn("Time (s)", app.code[0].value)
         self.assertIn("Force, N", app.code[0].value)
 
-    def test_csv_download_is_disabled_until_points_exist(self):
+    def test_csv_export_appears_only_after_points_exist(self):
         app, _, (dataset,), _ = self.create_app_with_datasets()
 
-        self.assertTrue(app.get("download_button")[0].disabled)
+        self.assertEqual(app.get("download_button"), [])
 
         dataset.points.append((18, 12))
         app.run()
 
         self.assertFalse(app.exception)
+        self.assertEqual(len(app.get("download_button")), 1)
         self.assertFalse(app.get("download_button")[0].disabled)
 
 if __name__ == "__main__":

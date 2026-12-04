@@ -1,4 +1,4 @@
-"""Calibrated coordinate tables and CSV export for PlotTrace."""
+"""Calibrated coordinate tables and CSV export for Locus."""
 
 import csv
 from io import StringIO
